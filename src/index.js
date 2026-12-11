@@ -20,6 +20,7 @@ import { tags } from "@lezer/highlight";
 import { GFM } from "@lezer/markdown";
 import { matchFrontMatter, PropertiesWidget, propertiesTheme, yamlProperties } from "./front-matter.js";
 import { lineReordering } from "./line-reorder.js";
+import { markdownLineNumbers } from "./line-numbers.js";
 import { noteMdParser } from "./markdown-parse.js";
 
 /**
@@ -53,7 +54,6 @@ function ensureMarkdownScaffold(text) {
  * 标题位（用户 2026-12-07 定：标题与文件名分开）。
  * 笔记标题＝正文第一块若是 ATX 一级标题（`# 文字`）；显示时不画 `#`，可以就地编辑。
  * 没有这一行时编辑器显示浅灰「无标题」占位——占位只是画面，不写进文件。
- * 空笔记应先经 ensureMarkdownScaffold 变成 `# \n`，此时是行内占位，标题与正文各一行。
  * 返回 `{ line, title, markEnd, empty }`：`line` 是标题位所在行（YAML 后可留空行），
  * `title` 表示这行确实是 `# ` 一级标题，`markEnd` 是 `#` 与其后空格结束的位置，
  * `empty` 表示标题行存在但没有文字。
@@ -277,39 +277,7 @@ class ListMarkWidget extends WidgetType {
   }
 }
 
-/**
- * 点「无标题」：光标进标题位。还没有 `# ` 时先插入空标题行并留出正文行（`# \n`），
- * 这样标题和正文是两个位置——对标 Notion。不要只插 `# ` 不换行，否则正文没地方点。
- */
-function focusTitlePlaceholder(view) {
-  view.focus();
-  const doc = view.state.doc;
-  const slot = titleSlot(doc, matchFrontMatter(doc.toString()));
-  if (!slot.title) {
-    view.dispatch({
-      changes: { from: slot.line.from, insert: "# \n" },
-      selection: { anchor: slot.line.from + 2 },
-      userEvent: "input",
-    });
-    return;
-  }
-  // 只有标题一行时补一个空正文行，避免下方向键跑到行尾画出异常大光标。
-  if (slot.line.number >= doc.lines) {
-    view.dispatch({
-      changes: { from: slot.line.to, insert: "\n" },
-      selection: { anchor: slot.markEnd },
-      userEvent: "input",
-    });
-    return;
-  }
-  view.dispatch({ selection: { anchor: slot.markEnd } });
-}
-
-/**
- * 块级「无标题」占位：首行还不是 `# ` 时浮在正文上方（画面，不进文档）。
- * 空 `# ` 标题行改用 CSS ::before，不再挂行内 widget，避免光标把字挤开。
- * 点占位见 focusTitlePlaceholder。
- */
+// The title input only materializes a Markdown heading after text is committed.
 class TitlePlaceholderWidget extends WidgetType {
   constructor(pos) {
     super();
@@ -321,19 +289,60 @@ class TitlePlaceholderWidget extends WidgetType {
   }
 
   toDOM(view) {
-    const el = document.createElement("div");
-    el.className = "cm-md-title-ph cm-md-title-ph-block";
-    el.textContent = "无标题";
-    // 控件坐标不能映射回标题位；触屏用 pointerdown（勿再叠加 touchend，会连落两次）。
-    const onDown = (event) => {
-      if (event.button != null && event.button !== 0) return;
-      event.preventDefault();
-      event.stopPropagation();
-      focusTitlePlaceholder(view);
+    const doc = view.dom.ownerDocument;
+    const input = doc.createElement("input");
+    const english = doc.documentElement.lang.toLowerCase().startsWith("en");
+    input.type = "text";
+    input.className = "cm-md-title-ph cm-md-title-ph-block";
+    input.placeholder = english ? "Untitled" : "无标题";
+    input.setAttribute("aria-label", english ? "Title" : "标题");
+    let composing = false;
+
+    const commit = () => {
+      const title = input.value.trimStart();
+      if (!title.trim() || !input.isConnected) return;
+      const { state } = view;
+      const fm = state.field(frontMatterField).fm;
+      const slot = titleSlot(state.doc, fm);
+      if (slot.title) return;
+      const from = Math.max(slot.line.from, fm?.to ?? 0);
+      const separator = fm && from === fm.to && from > 0 && state.doc.sliceString(from - 1, from) !== "\n"
+        ? "\n" : "";
+      const heading = separator + "# " + title;
+      view.dispatch({
+        changes: { from, insert: heading + "\n" },
+        selection: { anchor: from + heading.length },
+        userEvent: "input.type",
+      });
+      view.focus();
     };
-    el.addEventListener("pointerdown", onDown);
-    el.addEventListener("mousedown", onDown);
-    return el;
+    input.addEventListener("compositionstart", () => { composing = true; });
+    input.addEventListener("compositionend", () => {
+      composing = false;
+      commit();
+    });
+    input.addEventListener("input", (event) => {
+      if (!composing && !event.isComposing) commit();
+    });
+    input.addEventListener("blur", () => { input.value = ""; });
+    input.addEventListener("paste", (event) => {
+      const text = event.clipboardData?.getData("text/plain");
+      if (composing || !text || !/[\r\n]/.test(text)) return;
+      event.preventDefault();
+      input.value = text.replace(/\r\n?|\n/g, " ");
+      commit();
+    });
+    input.addEventListener("keydown", (event) => {
+      if (composing || event.isComposing || event.keyCode === 229) return;
+      if (event.key !== "Enter" && event.key !== "ArrowDown" && event.key !== "Escape") return;
+      event.preventDefault();
+      const { state } = view;
+      const fm = state.field(frontMatterField).fm;
+      const slot = titleSlot(state.doc, fm);
+      view.dispatch({ selection: { anchor: Math.max(slot.line.from, fm?.to ?? 0) } });
+      view.focus();
+    });
+    return input;
   }
 
   ignoreEvent() {
@@ -357,11 +366,9 @@ const backlinkData = StateField.define({
 function frontMatterView(doc, documentKey, backlinks) {
   const fm = matchFrontMatter(doc.toString());
   const properties = fm?.fence === "---" ? yamlProperties(fm.yaml) : null;
-  if (!properties && !backlinks.items.length) {
-    return { fm, documentKey, backlinks, hasPanel: false, structured: false, decorations: Decoration.none, hidden: Decoration.none };
-  }
+  const hasPanel = !!properties || backlinks.items.length > 0;
   const slot = titleSlot(doc, fm);
-  const bodyStart = slot.line.from;
+  const bodyStart = Math.max(slot.line.from, fm?.to ?? 0);
   const conceal = properties
     ? Decoration.replace({ block: true, inclusiveStart: true, inclusiveEnd: false }).range(0, bodyStart)
     : null;
@@ -371,12 +378,14 @@ function frontMatterView(doc, documentKey, backlinks) {
       block: true, side: -2, widget: new TitlePlaceholderWidget(bodyStart),
     }).range(bodyStart));
   }
-  ranges.push(Decoration.widget({
-    block: true, side: slot.title ? 1 : -1,
-    widget: new PropertiesWidget(properties ? fm : null, properties ?? [], documentKey, backlinks),
-  }).range(slot.title ? slot.line.to : bodyStart));
+  if (hasPanel) {
+    ranges.push(Decoration.widget({
+      block: true, side: slot.title ? 1 : -1,
+      widget: new PropertiesWidget(properties ? fm : null, properties ?? [], documentKey, backlinks),
+    }).range(slot.title ? slot.line.to : bodyStart));
+  }
   return {
-    fm, documentKey, backlinks, hasPanel: true, structured: !!properties, editableStart: slot.markEnd,
+    fm, documentKey, backlinks, structured: !!properties, editableStart: slot.title ? slot.markEnd : bodyStart,
     decorations: Decoration.set(ranges, true),
     hidden: conceal ? Decoration.set([conceal]) : Decoration.none,
   };
@@ -417,8 +426,70 @@ const protectFrontMatter = EditorState.changeFilter.of((tr) => {
   return allowed;
 });
 
+// Keep the caret in the title when a keyboard or IME deletes its hidden ATX prefix.
+const protectTitlePrefix = EditorState.transactionFilter.of((tr) => {
+  const { doc, selection } = tr.startState;
+  const caret = selection.main;
+  if (!tr.docChanged || !caret.empty || !(tr.isUserEvent("delete") || tr.isUserEvent("input.type"))) return tr;
+  const line = doc.lineAt(caret.head);
+  if (!/^#[ 	]*$/.test(doc.sliceString(line.from, caret.head))) return tr;
+  const slot = titleSlot(doc, tr.startState.field(frontMatterField, false)?.fm);
+  if (!slot.title || caret.head !== slot.markEnd) return tr;
+
+  let removesPrefix = false;
+  tr.changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
+    if (!inserted.length && from < slot.markEnd && to === caret.head) removesPrefix = true;
+  });
+  return removesPrefix ? [] : tr;
+});
+
+// A bare ATX marker is an empty title. Add its separator when text first follows it.
+const completeTitlePrefix = EditorState.transactionFilter.of((tr) => {
+  const { doc, selection } = tr.startState;
+  const caret = selection.main;
+  if (!tr.docChanged || !caret.empty || !tr.isUserEvent("input")) return tr;
+  const line = doc.lineAt(caret.head);
+  if (line.text !== "#" || caret.head !== line.to) return tr;
+  const slot = titleSlot(doc, tr.startState.field(frontMatterField, false)?.fm);
+  if (slot.line.from !== line.from || !slot.empty) return tr;
+
+  let needsSpace = false;
+  tr.changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
+    if (from === caret.head && to === from && /^\S/.test(inserted.toString())) needsSpace = true;
+  });
+  return needsSpace ? [tr, { changes: { from: caret.head, insert: " " }, sequential: true }] : tr;
+});
+
+// Typing at the end of a metadata-only file starts the body below the closing fence.
+const startBodyAfterFrontMatter = EditorState.transactionFilter.of((tr) => {
+  if (!tr.docChanged || !tr.isUserEvent("input")) return tr;
+  const { doc, selection } = tr.startState;
+  const fm = tr.startState.field(frontMatterField, false)?.fm;
+  const { main: caret } = selection;
+  if (!fm || fm.to !== doc.length || !caret.empty || caret.head !== fm.to ||
+      /[\r\n]$/.test(doc.sliceString(fm.to - 1))) return tr;
+
+  let needsBreak = false;
+  tr.changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
+    if (from === fm.to && to === from && /^[^\r\n]/.test(inserted.toString())) needsBreak = true;
+  });
+  return needsBreak ? [tr, { changes: { from: fm.to, insert: "\n" }, sequential: true }] : tr;
+});
+
+function singleLineTitlePaste(text, state) {
+  if (!/[\r\n]/.test(text)) return text;
+  const slot = titleSlot(state.doc, state.field(frontMatterField, false)?.fm);
+  const { from, to } = state.selection.main;
+  return slot.title && from >= slot.markEnd && to <= slot.line.to
+    ? text.replace(/\r\n?|\n/g, " ") : text;
+}
+
 function liveMarkdown() {
-  return [frontMatterField, keepCaretInBody, protectFrontMatter, livePreviewPlugin()];
+  return [
+    frontMatterField, keepCaretInBody, protectFrontMatter, protectTitlePrefix,
+    completeTitlePrefix, startBodyAfterFrontMatter,
+    EditorView.clipboardInputFilter.of(singleLineTitlePaste), livePreviewPlugin(),
+  ];
 }
 
 /**
@@ -854,7 +925,7 @@ function livePreviewPlugin() {
     const deco = [];
     const tables = [];
     const doc = view.state.doc;
-    const { fm, structured, hasPanel } = view.state.field(frontMatterField);
+    const { fm, structured } = view.state.field(frontMatterField);
     const fmTo = fm ? fm.to : -1;
     const slot = titleSlot(doc, fm);
 
@@ -1153,17 +1224,11 @@ function livePreviewPlugin() {
       );
     }
 
-    // 标题位占位（画面，不进文档）：
-    // 空标题行用行 class + CSS ::before（绝对定位），光标进去不会把「无标题」挤开；
-    // 首行不是 `# ` → 仍用块级 widget 浮在正文上方。
-    if (slot.title) {
-      if (slot.empty) {
-        deco.push(Decoration.line({ class: "cm-md-title-empty" }).range(slot.line.from));
-      }
-    } else if (!hasPanel) {
-      deco.push(
-        Decoration.widget({ widget: new TitlePlaceholderWidget(slot.line.from), side: -1 }).range(slot.line.from)
-      );
+    if (slot.empty) {
+      deco.push(Decoration.line({ class: "cm-md-title cm-md-title-empty" }).range(slot.line.from));
+    }
+    if (!doc.length) {
+      deco.push(Decoration.line({ class: "cm-md-empty-body" }).range(0));
     }
 
     // 表格的装饰是一次性按整表推的，顺序和语法树遍历交错，得连它一起排序。
@@ -1177,7 +1242,7 @@ function livePreviewPlugin() {
       }
       update(u) {
         if (u.docChanged || u.viewportChanged || u.selectionSet ||
-            u.startState.field(frontMatterField).hasPanel !== u.state.field(frontMatterField).hasPanel) {
+            u.startState.field(frontMatterField).structured !== u.state.field(frontMatterField).structured) {
           this.decorations = build(u.view);
         }
       }
@@ -1188,12 +1253,14 @@ function livePreviewPlugin() {
 
 /**
  * @param {HTMLElement} parent
- * @param {{ doc?: string, kind?: "markdown"|"plain", format?: string, lineReordering?: boolean,
+ * @param {{ doc?: string, kind?: "markdown"|"plain", format?: string, lineReordering?: boolean, showLineNumbers?: boolean,
  *           onChange?: (text: string) => void, onFormats?: (fmt: object) => void,
  *           onOpenLink?: (t: { href: string|null, wiki: string|null, from: number }) => void }} opts
  */
 function createEditor(parent, opts = {}) {
   const liveComp = new Compartment();
+  const numberComp = new Compartment();
+  let showLineNumbers = opts.showLineNumbers === true;
   // 撤销记录装进隔间：换一篇文档时重配一次（先撤掉再装回），整份记录清空，
   // 上一篇的步骤不会退进这一篇。
   const historyComp = new Compartment();
@@ -1205,8 +1272,12 @@ function createEditor(parent, opts = {}) {
   // 一次鼠标按下的上下文，用来在 click 时分辨「点一下」和「按住拖动选字」。
   let linkGesture = null;
 
+  function currentFormats(state) {
+    return isMd ? { ...detectFormats(state), lineNumbers: showLineNumbers } : {};
+  }
+
   function emitFormats(state) {
-    if (onFormats) onFormats(isMd ? detectFormats(state) : {});
+    if (onFormats) onFormats(currentFormats(state));
   }
 
   /** 撤销/重做栈里有没有东西，宿主按钮据此置灰；只随文档变化而变，选区动不影响。 */
@@ -1280,31 +1351,36 @@ function createEditor(parent, opts = {}) {
           paddingTop: "0",
           paddingBottom: "20px",
         },
-        // 空标题行的「无标题」：绝对定位叠在行上，不占排版宽度，点进去光标不会把它挤走。
+        // Both empty title states share the title row's typography and inset.
         ".cm-line.cm-md-title.cm-md-title-empty": { position: "relative" },
         ".cm-line.cm-md-title.cm-md-title-empty::before": {
           content: '"无标题"',
           position: "absolute",
-          left: "0.15em",
+          left: "6px",
           top: "0",
           color: "var(--dim)",
-          fontWeight: "700",
           pointerEvents: "none",
           userSelect: "none",
         },
-        // 块级「无标题」占位（首行还不是 `# `）：仍是可点的控件。
-        ".cm-md-title-ph": { color: "var(--dim)", cursor: "text" },
+        '&:lang(en) .cm-line.cm-md-title.cm-md-title-empty::before': { content: '"Untitled"' },
         ".cm-md-title-ph-block": {
           display: "block",
+          boxSizing: "border-box",
+          width: "100%",
+          border: "0",
+          outline: "none",
+          background: "transparent",
+          fontFamily: "inherit",
           fontSize: "40px",
           lineHeight: "1.2",
           fontWeight: "700",
-          color: "var(--dim)",
-          paddingTop: "0",
-          paddingBottom: "0",
-          marginBottom: "20px",
-          cursor: "text",
+          color: "var(--ink, var(--text))",
+          padding: "0 2px 20px 6px",
+          borderRadius: "0",
+          caretColor: "var(--accent, currentColor)",
         },
+        ".cm-md-title-ph-block::placeholder": { color: "var(--dim)", opacity: "1" },
+        ".cm-line.cm-md-empty-body": { minHeight: "28px" },
         // 源码模式的表格：数值取 rnx 的 .notion-simple-table（14px，R:3014-3019）与 td（8px 8px，R:3032-3036），
         // 格子里再叠一层正文块的 3px（R:919），于是竖向净留白 11px、横向 10px，和渲染视图一致。
         // 布局方式跟 Notion 自己的表格块同一套（行 flex + 单元格右边线，rnx styles.css:1672/:1677）。
@@ -1499,8 +1575,17 @@ function createEditor(parent, opts = {}) {
       ? [lang, syntaxHighlighting(codeHighlightStyle(dark), { fallback: false })]
       : [liveComp.of([])];
 
+  const numberExtension = isMd ? markdownLineNumbers((state) => {
+    const fm = matchFrontMatter(state.doc.toString());
+    const slot = titleSlot(state.doc, fm);
+    return {
+      first: fm?.fence === "---" ? state.doc.lineAt(fm.to).number : 1,
+      title: slot.title ? slot.line.number : 0,
+    };
+  }) : [];
+
   const extensions = [
-    lineNumbers(),
+    isMd ? numberComp.of(showLineNumbers ? numberExtension : []) : lineNumbers(),
     drawSelection(),
     highlightActiveLine(),
     historyComp.of(history()),
@@ -1508,43 +1593,10 @@ function createEditor(parent, opts = {}) {
     EditorView.theme(themeFont),
     keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
     EditorView.lineWrapping,
-    // 在标题位打字＝起标题（没有 `# ` 时画面显示「无标题」占位，占位不是文件内容）。
-    // 只在光标停在标题位行首、那一行又不是 `# ` 时接住一个实在的字：
-    // 那行本来就空 → 就地变成 `# 字`；那行是正文段落 → 在它上面另起一行标题，段落不动。
-    EditorView.inputHandler.of((view, from, to, text) => {
-      if (!isMd || /[\s]/.test(text)) return false;
-      const state = view.state;
-      const sel = state.selection.main;
-      if (!sel.empty || from !== to || sel.head !== from) return false;
-      const doc = state.doc;
-      const slot = titleSlot(doc, matchFrontMatter(doc.toString()));
-      if (slot.title || sel.head !== slot.line.from) return false;
-      const insert = slot.line.length === 0 ? `# ${text}` : `# ${text}\n`;
-      view.dispatch({
-        changes: { from: slot.line.from, insert },
-        selection: { anchor: slot.line.from + 2 + text.length },
-      });
-      return true;
-    }),
     EditorView.updateListener.of((u) => {
       if (u.docChanged && onChange) onChange(u.state.doc.toString());
       if (isMd && (u.docChanged || u.selectionSet)) emitFormats(u.state);
       if (u.docChanged) emitHistory(u.state);
-      // 删成空文档、或只剩一行空 `# ` 时立刻回到「空标题 + 空正文」，
-      // 避免下方向键没有第二行、在行尾画出超大光标。
-      if (isMd && u.docChanged) {
-        const raw = u.state.doc.toString();
-        if (raw === "" || raw === "\n" || /^#(?!#)[ \t]*$/.test(raw)) {
-          queueMicrotask(() => {
-            if (view.state.doc.toString() !== raw) return;
-            view.dispatch({
-              changes: { from: 0, to: view.state.doc.length, insert: "# \n" },
-              selection: { anchor: 2 },
-              annotations: Transaction.addToHistory.of(false),
-            });
-          });
-        }
-      }
     }),
     EditorView.domEventHandlers({
       // 点链接直接跳（2026-12-07 定：没有单独的预览态，这个界面就是最终界面，先得像个成品能用）。
@@ -1611,7 +1663,7 @@ function createEditor(parent, opts = {}) {
   const view = new EditorView({
     parent,
     state: EditorState.create({
-      doc: isMd ? ensureMarkdownScaffold(opts.doc) : (opts.doc ?? ""),
+      doc: opts.doc ?? "",
       extensions,
     }),
   });
@@ -1639,8 +1691,8 @@ function createEditor(parent, opts = {}) {
      * 替换本身不进撤销记录，换完把整份记录清空，撤销/重做两枚按钮随之变灰。
      */
     setDoc(text) {
-      const next = isMd ? ensureMarkdownScaffold(text) : (text ?? "");
-      // 整篇替换不是用户编辑：暂时摘掉 onChange，避免空文件被 scaffold 成 `# \n` 时误报脏。
+      const next = text ?? "";
+      // 整篇替换不是用户编辑：暂时摘掉 onChange，避免换文档时误报脏。
       const prevOnChange = onChange;
       onChange = null;
       view.dispatch({
@@ -1665,11 +1717,21 @@ function createEditor(parent, opts = {}) {
       if (on) showVisibleCaret();
     },
     getFormats() {
-      return isMd ? detectFormats(view.state) : {};
+      return currentFormats(view.state);
     },
     /** Toggle a format on the main selection (add if absent, remove if present). */
+    setLineNumbers(on) {
+      if (!isMd || on === showLineNumbers) return;
+      showLineNumbers = on;
+      view.dispatch({ effects: numberComp.reconfigure(on ? numberExtension : []) });
+      emitFormats(view.state);
+    },
     toggleFmt(fmtKind) {
       if (!isMd) return;
+      if (fmtKind === "lineNumbers") {
+        this.setLineNumbers(!showLineNumbers);
+        return;
+      }
       toggleFormat(view, fmtKind);
       emitFormats(view.state);
     },
@@ -1697,6 +1759,11 @@ function createEditor(parent, opts = {}) {
       if (!isMd) return false;
       const doc = view.state.doc;
       const slot = titleSlot(doc, matchFrontMatter(doc.toString()));
+      if (!slot.title) {
+        const field = view.contentDOM.querySelector(".cm-md-title-ph-block");
+        if (focus) field?.focus();
+        return !!field;
+      }
       if (!slot.empty) return false;
       view.dispatch({ selection: { anchor: slot.markEnd } });
       if (focus) view.focus();

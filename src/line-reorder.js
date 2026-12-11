@@ -7,6 +7,7 @@ const pinnedWidget = ".cm-note-properties, .cm-md-title-ph-block";
 const headings = ".cm-md-h1, .cm-md-h2, .cm-md-h3, .cm-md-h4, .cm-md-h5, .cm-md-h6";
 const gripWidth = 18, gripHeight = 22, gripGap = 10;
 const touchGripSize = 32, touchGripGap = 2;
+const gripIconWidth = 16, touchGripInset = 1;
 const px = (value) => parseFloat(value) || 0;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 
@@ -129,6 +130,51 @@ function makeGrip(doc) {
   return grip;
 }
 
+export function gripColumn(view) {
+  const scroll = view.scrollDOM.getBoundingClientRect();
+  const content = view.contentDOM.getBoundingClientRect();
+  const css = view.dom.ownerDocument.defaultView.getComputedStyle(view.contentDOM);
+  const left = content.left + px(css.paddingLeft);
+  const touch = view.dom.hasAttribute("data-reorder-touch");
+  const width = touch ? touchGripSize : gripWidth;
+  const gap = touch ? touchGripGap : gripGap;
+  const gripLeft = Math.max(scroll.left, left - width - gap);
+  const available = Math.max(0, Math.min(width, left - scroll.left - 2));
+  const iconRoom = Math.max(0, available - touchGripInset);
+  const iconOffset = touch ? iconRoom - Math.min(gripIconWidth, iconRoom) / 2 : available / 2;
+  return {
+    scroll, left, right: content.right - px(css.paddingRight),
+    gripLeft, gripWidth: available, iconCenter: gripLeft + iconOffset,
+  };
+}
+
+export function rowAnchor(view, row) {
+  if (!row) return null;
+  const win = view.dom.ownerDocument.defaultView;
+  const rect = row.getBoundingClientRect();
+  const css = win.getComputedStyle(row);
+  const h = px(css.lineHeight) || view.defaultLineHeight;
+  const center = rect.top + px(css.borderTopWidth) + px(css.paddingTop) + h / 2;
+  const marker = row.querySelector(".cm-md-task, .cm-md-li-mark");
+  if (marker) {
+    const box = marker.getBoundingClientRect();
+    return { y: box.top + box.height / 2 };
+  }
+  const image = row.querySelector(".cm-md-img-box-block");
+  if (image) {
+    const box = image.getBoundingClientRect();
+    return { y: box.top + Math.min(box.height / 2, h / 2) };
+  }
+  if (row.matches(".cm-md-hr")) return { y: rect.bottom - px(css.borderBottomWidth) / 2 };
+  const cell = row.querySelector(".cm-md-td");
+  if (cell) {
+    const inner = win.getComputedStyle(cell);
+    const y = cell.getBoundingClientRect().top + px(inner.borderTopWidth) + px(inner.paddingTop) + h / 2;
+    return { y };
+  }
+  return { y: center, step: h };
+}
+
 const reorderTheme = EditorView.theme({
   "&": { position: "relative" },
   ".cm-reorder-layer": { position: "absolute", inset: "0", zIndex: "4", pointerEvents: "none", overflow: "hidden" },
@@ -137,8 +183,8 @@ const reorderTheme = EditorView.theme({
     padding: "0", border: "0", borderRadius: "4px", background: "transparent", pointerEvents: "auto",
     color: "var(--dim, #8e8b86)", cursor: "grab", touchAction: "none",
   },
-  "&[data-reorder-touch] .cm-reorder-grip": { justifyItems: "end", paddingInlineEnd: "1px" },
-  ".cm-reorder-grip svg": { width: "16px", height: "16px", maxWidth: "100%", fill: "currentColor" },
+  "&[data-reorder-touch] .cm-reorder-grip": { justifyItems: "end", paddingInlineEnd: `${touchGripInset}px` },
+  ".cm-reorder-grip svg": { width: `${gripIconWidth}px`, height: "16px", maxWidth: "100%", fill: "currentColor" },
   ".cm-reorder-grip:hover": { background: "var(--hover, #8882)" },
   ".cm-reorder-grip[data-dragging]": {
     background: "color-mix(in srgb, var(--text, currentColor) 13%, transparent)", cursor: "grabbing",
@@ -270,18 +316,7 @@ export function lineReordering(firstBodyLine, parseTree) {
     geometry() {
       const { view } = this;
       const root = view.dom.getBoundingClientRect();
-      const scroll = view.scrollDOM.getBoundingClientRect();
-      const content = view.contentDOM.getBoundingClientRect();
-      const css = this.win.getComputedStyle(view.contentDOM);
-      const left = content.left + px(css.paddingLeft);
-      const width = this.touch ? touchGripSize : gripWidth;
-      const gap = this.touch ? touchGripGap : gripGap;
-      return {
-        root, scroll, top: view.documentTop,
-        left, right: content.right - px(css.paddingRight),
-        gripLeft: Math.max(scroll.left, left - width - gap),
-        gripWidth: Math.min(width, left - scroll.left - 2),
-      };
+      return { root, top: view.documentTop, ...gripColumn(view) };
     }
 
     at(y, geometry, allowBlank, line) {
@@ -317,31 +352,6 @@ export function lineReordering(firstBodyLine, parseTree) {
       return (node.nodeType === 1 ? node : node.parentElement)?.closest(".cm-line");
     }
 
-    rowAnchor(row) {
-      if (!row) return null;
-      const rect = row.getBoundingClientRect();
-      const css = this.win.getComputedStyle(row);
-      const h = px(css.lineHeight) || this.view.defaultLineHeight;
-      const center = rect.top + px(css.borderTopWidth) + px(css.paddingTop) + h / 2;
-      const marker = row.querySelector(".cm-md-task, .cm-md-li-mark");
-      if (marker) {
-        const box = marker.getBoundingClientRect();
-        return { y: box.top + box.height / 2 };
-      }
-      const image = row.querySelector(".cm-md-img-box-block");
-      if (image) {
-        const box = image.getBoundingClientRect();
-        return { y: box.top + Math.min(box.height / 2, h / 2) };
-      }
-      if (row.matches(".cm-md-hr")) return { y: rect.bottom - px(css.borderBottomWidth) / 2 };
-      const cell = row.querySelector(".cm-md-td");
-      if (cell) {
-        const inner = this.win.getComputedStyle(cell);
-        const y = cell.getBoundingClientRect().top + px(inner.borderTopWidth) + px(inner.paddingTop) + h / 2;
-        return { y };
-      }
-      return { y: center, step: h };
-    }
 
     gripAnchor(hit, scroll) {
       const { first, last } = hit.range;
@@ -355,13 +365,13 @@ export function lineReordering(firstBodyLine, parseTree) {
           row = code;
         }
       }
-      let anchor = this.rowAnchor(row);
+      let anchor = rowAnchor(this.view, row);
       const min = scroll.top + this.handleHeight / 2;
       const max = scroll.bottom - this.handleHeight / 2;
       if (!anchor || anchor.y < min || anchor.y > max) {
         line = hit.line;
         row = this.rowAt(line);
-        anchor = this.rowAnchor(row);
+        anchor = rowAnchor(this.view, row);
         if (!anchor) return null;
         if (anchor.step && anchor.y < min) anchor.y += Math.ceil((min - anchor.y) / anchor.step) * anchor.step;
         if (anchor.y < min || anchor.y > max || anchor.y >= row.getBoundingClientRect().bottom) return null;
@@ -459,11 +469,19 @@ export function lineReordering(firstBodyLine, parseTree) {
       this.grip.style.height = `${this.handleHeight}px`;
       this.grip.style.top = `${anchor.y - root.top - this.handleHeight / 2}px`;
       this.grip.hidden = false;
+      this.markGripRow(this.rowAt(anchor.line));
+    }
+
+    markGripRow(row) {
+      if (this.gripRow !== row) this.gripRow?.removeAttribute("data-reorder-grip");
+      row?.setAttribute("data-reorder-grip", "");
+      this.gripRow = row;
     }
 
     hideGrip() {
       this.source = null;
       this.grip.hidden = true;
+      this.markGripRow(null);
     }
 
     pointerDown(event) {
@@ -523,7 +541,9 @@ export function lineReordering(firstBodyLine, parseTree) {
       const { scrollDOM } = this.view;
       const y = this.drag.gripTop + this.drag.scrollTop - scrollDOM.scrollTop;
       this.grip.style.top = `${y}px`;
-      this.grip.toggleAttribute("data-offscreen", y + root.top < scroll.top || y + root.top + this.handleHeight > scroll.bottom);
+      const offscreen = y + root.top < scroll.top || y + root.top + this.handleHeight > scroll.bottom;
+      this.grip.toggleAttribute("data-offscreen", offscreen);
+      this.markGripRow(offscreen ? null : this.rowAt(this.previewStart));
       const { source } = this.drag;
       const from = Math.max(scroll.top, this.contentEdge(source, false, geometry));
       const to = Math.min(scroll.bottom, this.contentEdge(source, true, geometry));
